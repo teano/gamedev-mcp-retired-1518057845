@@ -18,7 +18,8 @@ from mcp.client.stdio import stdio_client
 src = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(src))
 from pipeline_mcp.catalog import refresh
-from pipeline_mcp.workspace import Workspace
+from pipeline_mcp.results import get_pages
+from pipeline_mcp.workspace import Workspace, encode
 
 
 def runmaps(folder):
@@ -48,6 +49,30 @@ def runmaps(folder):
     c = refresh(w)
     assert c["changed"] == 10
     out["synthetic"] = [a, b, c]
+    queries = [
+        {"view": "types"},
+        {"view": "prefabs"},
+        {"view": "parts", "focus": "Owner1"},
+        {"view": "neighbors", "path": "Module0/Owner1.cs"},
+        {"view": "symbols", "focus": "Owner1"},
+    ]
+    measures = []
+    for n in range(2):
+        t = time.perf_counter()
+        response = get_pages(w, "demo", "reviewer", queries)
+        elapsed = time.perf_counter() - t
+        pages = response["results"]
+        assert all(item["cached"] == bool(n) for item in pages)
+        measures.append(dict(ms=round(1000 * elapsed, 2), hits=sum(z["cached"] for z in pages)))
+    details = get_pages(w, "demo", "reviewer", [{"ticket": item["ticket"]} for item in pages])
+    out["batch"] = dict(
+        measures=measures,
+        compact_chars=len(encode(response)),
+        full_chars=len(encode(details)),
+        queries=len(queries),
+    )
+    assert all(len(z["full"]["items"]) for z in details["results"])
+    print("map_batch", out["batch"], flush=True)
     print("big", out["synthetic"], flush=True)
     return out
 

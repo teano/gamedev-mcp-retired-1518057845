@@ -7,9 +7,10 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 
 from .languages import CODE, MEDIA, SUPPORTED, UNITY, parse
+from .owners import grouped_declarations
 from .workspace import MAX_TEXT, digest, encode, fingerprint, require
 
-PARSER_VERSION = 3
+PARSER_VERSION = 10
 
 
 def family(path):
@@ -78,6 +79,8 @@ def rebuild_graph(db):
         p = PurePosixPath(path)
         if path.endswith(".meta") and "guid" in info:
             guids[info["guid"]].add(path[:-5])
+        if p.suffix.lower() in (".asmref", ".asmdef", ".csproj"):
+            owner_dirs[str(p.parent)].add(path)
         if "assembly" in info:
             if p.suffix == ".asmdef":
                 assemblies[info["assembly"]].add(path)
@@ -87,12 +90,56 @@ def rebuild_graph(db):
         if "Resources" in p.parts[:-1] and not path.endswith(".meta"):
             key = PurePosixPath(*p.parts[p.parts.index("Resources") + 1 :]).with_suffix("")
             resources[str(key)].add(path)
-    for r in db.execute("SELECT path,name FROM symbols WHERE kind='type'"):
+    local_names = defaultdict(set)
+    local_types = {
+        path: set(info["local_types"]) for path, info in data.items() if "local_types" in info
+    }
+    for r in db.execute("SELECT path,name,start FROM symbols WHERE kind='type'"):
+        if r["start"] in local_types.get(r["path"], ()):
+            local_names[r["path"]].add(r["name"])
+            continue
         names[(family(r["path"]), r["name"])].add(r["path"])
     modules = {}
+
+    def assembly_key(p):
+        for parent in p.parents:
+            marks = owner_dirs.get(str(parent), ())
+            candidates = [s for s in marks if s.lower().endswith((".asmdef", ".asmref"))]
+            if not candidates and not (str(parent) == "." and p.parts[0] in ("Assets", "Packages")):
+                candidates = [s for s in marks if s.lower().endswith(".csproj")]
+            if not candidates:
+                continue
+            if len(candidates) != 1:
+                return None
+            mark = candidates[0]
+            if mark.lower().endswith(".csproj"):
+                return mark
+            value = data[mark].get("assembly")
+            if not value:
+                return None
+            if mark.lower().endswith(".asmdef"):
+                return mark
+            if value.startswith("GUID:"):
+                targets = guids.get(value[5:].lower(), set())
+            else:
+                targets = assemblies.get(value, set())
+            if len(targets) != 1:
+                return None
+            resolved = next(iter(targets))
+            return resolved if resolved in data and resolved.lower().endswith(".asmdef") else None
+        return ""
+
     for path in data:
         p = PurePosixPath(path)
-        marker = next((owner_dirs[str(d)] for d in p.parents if str(d) in owner_dirs), None)
+        marker = next(
+            (
+                owner_dirs[str(d)]
+                for d in p.parents
+                if str(d) in owner_dirs
+                and not (str(d) == "." and p.parts[0] in ("Assets", "Packages"))
+            ),
+            None,
+        )
         if marker and len(marker) == 1:
             owner = next(iter(marker))
             module = data[owner].get("assembly", str(PurePosixPath(owner).parent))
@@ -107,16 +154,43 @@ def rebuild_graph(db):
             )
         else:
             module = p.parts[0] if len(p.parts) > 1 else "."
+        if p.suffix.lower() == ".cs":
+            marker_id = assembly_key(p)
+            if marker_id is None:
+                marker_id = "unknown:" + path
+                gaps.append("unresolved assembly " + path)
+            elif marker_id:
+                module = data[marker_id].get("assembly", marker_id)
+                marker_id = "assembly:" + marker_id
+            else:
+                # A display label may repeat under different Unity package roots.
+                if p.parts[0] == "Packages" and len(p.parts) > 2:
+                    module = "/".join(p.parts[:2])
+                base = p.parts[0] if len(p.parts) > 1 else "."
+                marker_id = (
+                    "inferred:"
+                    + base
+                    + "/"
+                    + module
+                    + (":editor" if "Editor" in p.parts else ":runtime")
+                )
+            info = data[path]
+            info["unit"] = marker_id
+            db.execute("UPDATE files SET info=? WHERE path=?", (encode(info), path))
         modules[path] = module
     db.executemany("UPDATE files SET module=? WHERE path=?", ((m, p) for p, m in modules.items()))
-    partial = defaultdict(set)
-    for r in db.execute("SELECT path,owner,name,signature FROM symbols WHERE kind='type'"):
-        if "partial" in r["signature"].split():
-            partial[(modules[r["path"]], r["owner"])].add(r["path"])
     db.execute("DELETE FROM edges")
     edges = set()
-    grouped_types = {frozenset(parts) for parts in partial.values() if len(parts) > 1}
-    for (_, owner), pieces in partial.items():
+    grouped_types = set()
+    by_short = defaultdict(set)
+    for module, owner, decls, partial, ambiguous, unit in grouped_declarations(db):
+        if unit.startswith("file:") and family(decls[0]["path"]) == ".cs":
+            continue
+        by_short[(family(decls[0]["path"]), decls[0]["name"])].add((owner, unit))
+        if not partial or ambiguous or len(decls) < 2:
+            continue
+        pieces = frozenset(r["path"] for r in decls)
+        grouped_types.add((decls[0]["name"], pieces))
         for path in pieces:
             for other in pieces - {path}:
                 edges.add((path, other, "partial_hint", owner, 0))
@@ -136,9 +210,13 @@ def rebuild_graph(db):
                 )
             elif k == "type_hint":
                 found = names.get((family(path), token), set())
-                if not found or path in found:
+                if not found or path in found or token in local_names.get(path, ()):
                     continue
-                if len(found) > 1 and frozenset(found) in grouped_types:
+                if (
+                    len(found) > 1
+                    and len(by_short[family(path), token]) == 1
+                    and (token, frozenset(found)) in grouped_types
+                ):
                     for part in found:
                         edges.add((path, part, "type_hint", token, line))
                     continue
@@ -199,7 +277,11 @@ def rebuild_graph(db):
     for guid, paths in guids.items():
         if len(paths) > 1:
             gaps.append("duplicate GUID " + guid)
-    gaps.extend("ambiguous module " + d for d, owners in owner_dirs.items() if len(owners) > 1)
+    gaps.extend(
+        "ambiguous module " + d
+        for d, owners in owner_dirs.items()
+        if len(owners) > 1 and sum(n.endswith((".asmdef", ".asmref")) for n in owners) > 1
+    )
     return gaps
 
 
@@ -219,7 +301,7 @@ def refresh(ws, strict=False):
             if strict or not row or row["stamp"] != stamp:
                 changed += store_file(ws, db, rel, p, stamp, row)
         db.executemany("DELETE FROM files WHERE path=?", [(p,) for p in old])
-        if changed or old or not prev or strict:
+        if changed or old or not prev:
             issues = rebuild_graph(db)
             inventory_id = fingerprint(
                 [tuple(r) for r in db.execute("SELECT path,sha FROM files ORDER BY path")]
@@ -243,6 +325,8 @@ def refresh(ws, strict=False):
                 inventory(ws) == current and sorted(ws.gaps) == excluded,
                 "Project changed during scan. Refresh again",
             )
+        if not prev or version != prev["version"]:
+            db.execute("DELETE FROM map_results")
         db.execute(
             "INSERT OR REPLACE INTO snapshot VALUES (1,?,?,?)", (version, encode(gaps), time.time())
         )

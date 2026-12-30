@@ -1,6 +1,6 @@
 """Shared command and MCP contracts. All operations stay bound to the startup checkout."""
 
-from . import navigation, workflow
+from . import navigation, results, workflow
 from .catalog import refresh
 from .workspace import require
 
@@ -18,6 +18,8 @@ def operations(ws):
             product_edits=ws.edits,
             storage="local",
             format=1,
+            map_format=results.FORMAT,
+            package="0.29.1",
         )
 
     def refresh_index(strict: bool = False) -> dict:
@@ -35,9 +37,24 @@ def operations(ws):
         version: str = "",
     ) -> dict:
         """View modules/dependencies/entrypoints/files/symbols/assets/tests/gaps by focus or links/objects/impact by file path.
+        Also types/parts, prefabs/shared, boundary by exact node name, boundary_links by path and name or #fileID, neighbors by path.
         Impact follows incoming references up to depth 3. Hints are not runtime evidence.
         Use version on subsequent pages. Check freshness after writes."""
         return navigation.project_map(ws, view, focus, path, role, offset, limit, depth, version)
+
+    def map_batch(
+        run: str,
+        role: str,
+        queries: list[dict] | dict,
+        task: str = "",
+        version: str = "",
+        budget: int = 4800,
+    ) -> dict:
+        """Compact read-only map pages. Pass the current run ID, role and up to 16 queries.
+        Each query: view, optional focus/path/offset/limit/depth. Use {"ticket":"..."} alone
+        to expand a stored page. For an open task pass task, and keep role/run unchanged.
+        Check truncated, next and warnings. Never grants approval or restores agent authority."""
+        return results.get_pages(ws, run, role, queries, task, version, budget)
 
     def inspect_skeleton(path: str, offset: int = 0, limit: int = 30) -> dict:
         """Return declarations and spans in one source. Use repo_map symbols for other parts."""
@@ -179,6 +196,7 @@ def operations(ws):
         workspace_status,
         refresh_index,
         repo_map,
+        map_batch,
         inspect_skeleton,
         read_source,
         trace_terms,

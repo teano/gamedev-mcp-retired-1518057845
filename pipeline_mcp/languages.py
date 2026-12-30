@@ -26,6 +26,7 @@ CONFIG = {
     ".toml",
     ".asmdef",
     ".asmref",
+    ".csproj",
     ".uxml",
     ".uss",
     ".html",
@@ -85,7 +86,7 @@ LOAD = re.compile(
     r"\b(Resources\.Load(?:All|Async)?|Addressables\.LoadAssetAsync|load|preload)"
     r'(?:<[^>\n]*>)?\s*\(\s*["\x27]([^"\x27\r\n]+)["\x27]\s*[,)]'
 )
-LOCAL = re.compile(r"(?:^\s*(?:-\s*)?)([\w.]+):\s*\{fileID:\s*(-?\d+)\s*\}")
+LOCAL = re.compile(r"(?:^\s*(?:-\s*)?)([\w.<>-]+):\s*\{fileID:\s*(-?\d+)\s*\}")
 HEADER = re.compile(r"^--- !u!\d+ &(-?\d+)")
 
 
@@ -125,7 +126,33 @@ def declaration(node, raw, owner, name, kind):
     )
 
 
-def declarations(raw, ext, links):
+def qualified(node):
+    if node is None:
+        return ""
+    if node.type == "qualified_name":
+        return ".".join(qualified(n) for n in node.named_children if n.type != "comment")
+    return node.text.decode().removeprefix("@")
+
+
+def marked_serialized(node, field_target=False):
+    for group in node.named_children:
+        if group.type != "attribute_list":
+            continue
+        if field_target and not any(
+            k.type == "attribute_target_specifier" and k.text.split(b":")[0].strip() == b"field"
+            for k in group.named_children
+        ):
+            continue
+        for attribute in group.named_children:
+            if attribute.type != "attribute":
+                continue
+            label = qualified(attribute.child_by_field_name("name")).split(".")[-1]
+            if label.removesuffix("Attribute") in ("SerializeField", "SerializeReference"):
+                return True
+    return False
+
+
+def declarations(raw, ext, links, info):
     syntax = parser(ext[1:] if ext in {".cs", ".ts", ".tsx"} else "js").parse(raw)
     nodes = syntax.root_node.named_children
     scope = next(
@@ -136,14 +163,14 @@ def declarations(raw, ext, links):
         ),
         None,
     )
-    stack = [(syntax.root_node, scope.text.decode() if scope else "")]
+    stack = [(syntax.root_node, qualified(scope), False)]
     items = []
     terms = set()
     while stack:
-        node, owner = stack.pop()
+        node, owner, local_type = stack.pop()
         kind = node.type
         ident = node.child_by_field_name("name")
-        name = ident.text.decode() if ident else ""
+        name = qualified(ident) if ext == ".cs" else (ident.text.decode() if ident else "")
         if ext != ".cs":
             imported = None
             if kind in {"import_statement", "export_statement"}:
@@ -163,15 +190,15 @@ def declarations(raw, ext, links):
                 if ref.startswith("."):
                     links.append(["import", ref, imported.start_point.row + 1])
         if kind in {"identifier", "type_identifier"}:
-            token = node.text.decode()
+            token = node.text.decode().removeprefix("@") if ext == ".cs" else node.text.decode()
             if token and token[0].isupper():
                 terms.add((token, node.start_point.row + 1))
-        if name and kind == "namespace_declaration":
+        if name and kind in ("namespace_declaration", "internal_module"):
             owner = ".".join(filter(None, (owner, name)))
         elif name and kind in TYPES:
             arity = next(
                 (
-                    child.named_child_count
+                    sum(x.type == "type_parameter" for x in child.named_children)
                     for child in node.named_children
                     if child.type == "type_parameter_list"
                 ),
@@ -180,14 +207,42 @@ def declarations(raw, ext, links):
             full = name + ("~" + str(arity) if arity else "")
             owner = ".".join(filter(None, (owner, full)))
             items.append(declaration(node, raw, owner, name, "type"))
+            if ext == ".cs":
+                if any(c.type == "modifier" and c.text == b"partial" for c in node.named_children):
+                    info.setdefault("partial", []).append(node.start_byte)
+                local_type = local_type or any(
+                    c.type == "modifier" and c.text == b"file" for c in node.named_children
+                )
+                if local_type:
+                    info.setdefault("local_types", []).append(node.start_byte)
+                tag = kind
+                if kind == "record_declaration" and any(c.type == "struct" for c in node.children):
+                    tag = "record_struct"
+                info.setdefault("declaration_kind", {})[str(node.start_byte)] = tag
         elif name and kind in MEMBERS:
-            items.append(declaration(node, raw, owner, name, kind.split("_")[0]))
+            if ext == ".cs" and kind == "property_declaration" and marked_serialized(node, True):
+                info.setdefault("serialized_fields", []).append([owner, name])
+            items.append(
+                declaration(
+                    node,
+                    raw,
+                    owner,
+                    name,
+                    "field" if kind == "public_field_definition" else kind.split("_")[0],
+                )
+            )
+        elif kind == "field_definition":
+            field = node.child_by_field_name("property")
+            if field:
+                items.append(declaration(node, raw, owner, field.text.decode(), "field"))
         elif name and kind == "variable_declarator":
             value = node.child_by_field_name("value")
             parent = node.parent.parent if node.parent else None
             if value and value.type in ("arrow_function", "function_expression"):
                 items.append(declaration(node, raw, owner, name, "function"))
             elif parent and parent.type in ("field_declaration", "event_field_declaration"):
+                if ext == ".cs" and marked_serialized(parent):
+                    info.setdefault("serialized_fields", []).append([owner, name])
                 shared = (
                     sum(c.type == "variable_declarator" for c in node.parent.named_children) > 1
                 )
@@ -200,7 +255,14 @@ def declarations(raw, ext, links):
                         "field_part" if shared else "field",
                     )
                 )
-        stack.extend((child, owner) for child in reversed(node.named_children))
+        if ext != ".cs" and kind in (
+            "method_definition",
+            "function_declaration",
+            "function_expression",
+            "arrow_function",
+        ):
+            owner = ".".join(filter(None, (owner, name, "<locals>")))
+        stack.extend((child, owner, local_type) for child in reversed(node.named_children))
     return items, sorted(terms, key=lambda x: x[1]), syntax.root_node.has_error
 
 
@@ -233,6 +295,8 @@ def python_declarations(raw, text):
                     raw[a:b].splitlines()[0].decode()[:190],
                 )
             )
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = ".".join(filter(None, (owner, node.name, "<locals>")))
         if isinstance(node, ast.ImportFrom):
             if node.module:
                 prefix = "." * node.level + node.module
@@ -283,9 +347,11 @@ def parse(path, raw):
         items, terms, imports = python_declarations(raw, text)
         links.extend(imports)
     elif ext in CODE:
-        items, terms, error = declarations(raw, ext, links)
+        items, terms, error = declarations(raw, ext, links, info)
         if error:
             warning = "syntax tree incomplete"
+        elif ext == ".cs" and re.search(r"(?m)^\s*#\s*if\b", text):
+            warning = "conditional compilation: verify active declarations"
     if ext == ".md":
         info["title"] = next(
             (x.lstrip("# ").strip()[:100] for x in text.splitlines() if x.startswith("# ")), ""
@@ -297,21 +363,86 @@ def parse(path, raw):
     links.extend(["type_hint", name, line] for name, line in first.items())
     local, objects = [], {}
     obj_id = ""
+    list_field = ""
+    list_indent = -1
     for i, line in enumerate(text.splitlines(), 1):
         if ext in UNITY:
             if m := HEADER.match(line):
                 obj_id = m[1]
-                objects[obj_id] = {"line": i}
+                if obj_id in objects:
+                    warning = "duplicate local ID"
+                objects[obj_id] = {
+                    "line": i,
+                    "class": line.split()[1].split("!")[-1],
+                    "stripped": line.rstrip().endswith(" stripped"),
+                }
+                list_field = ""
+                list_indent = -1
+            if line.strip():
+                indent = len(line) - len(line.lstrip())
+                if indent < list_indent or (
+                    indent == list_indent and not line.lstrip().startswith("-")
+                ):
+                    list_field = ""
+                    list_indent = -1
+                header = re.match(r"^\s*([\w.<>-]+):\s*$", line)
+                if header:
+                    list_field = header[1]
+                    list_indent = indent
             if obj_id and line.startswith("  m_Name:"):
-                objects[obj_id]["name"] = line.split(":", 1)[1].strip()[:80]
+                label = line.split(":", 1)[1].strip()
+                if label.startswith('"'):
+                    try:
+                        label = json.loads(label)
+                        label.encode("utf-8")
+                    except (ValueError, UnicodeError):
+                        warning = "unreadable quoted object name"
+                        label = ""
+                elif label.startswith("'") and label.endswith("'"):
+                    label = label[1:-1].replace("''", "'")
+                objects[obj_id]["name"] = label
+            if (
+                obj_id
+                and list_field == "m_Component"
+                and re.match(r"^\s*-\s*component:\s*\{fileID:\s*0\s*\}", line)
+            ):
+                objects[obj_id]["missing_component"] = True
+            if (
+                obj_id
+                and list_field == "m_Children"
+                and re.match(r"^\s*-\s*\{fileID:\s*0\s*\}", line)
+            ):
+                objects[obj_id]["missing_child"] = True
             if (m := LOCAL.match(line)) and m[2] != "0":
-                local.append([obj_id, m[1], m[2], i])
+                field = m[1]
+                if field == "component" and not (list_field == "m_Component" and list_indent == 2):
+                    field = "custom.component"
+                elif indent != 2 and field in ("m_Father", "m_GameObject"):
+                    field = "nested." + field
+                local.append([obj_id, field, m[2], i])
             elif (m := re.match(r"^\s*-\s*\{fileID:\s*(-?\d+)\s*\}", line)) and m[1] != "0":
-                local.append([obj_id, "[]", m[1], i])
+                field = list_field + "[]" if list_field else "[]"
+                if field == "m_Children[]" and list_indent != 2:
+                    field = "nested." + field
+                local.append([obj_id, field, m[1], i])
+        if ext in UNITY and not re.match(
+            r"^\s*(?:-\s*)?(?:[\w.<>-]+:\s*)?\{\s*fileID:\s*-?\d+\s*,", line
+        ):
+            # Quoted values and comments are not Unity object references.
+            continue
         if ext in UNITY or ext in CONFIG:
             for m in GUID.finditer(line):
                 if int(m[1], 16):
                     label = line.split(":", 1)[0].strip()[:72]
+                    if label == "- {fileID" and list_field:
+                        label = list_field + "[]"
+                    if ext in UNITY:
+                        if indent != 2 and label == "m_Script":
+                            label = "nested.m_Script"
+                        target = re.search(r"\bfileID:\s*(-?\d+)", line)
+                        info.setdefault("external", []).append(
+                            [obj_id, label, m[1].lower(), target[1] if target else "", i]
+                        )
                     links.append(
                         ["serialized", m[1].lower(), i, (f"#{obj_id} " if obj_id else "") + label]
                     )

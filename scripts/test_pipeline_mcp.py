@@ -699,6 +699,20 @@ class ProtocolTests(Fixture):
 
                     self.assertEqual((await call("workspace_status"))["project"], self.ws.key[:16])
                     self.assertEqual((await call("refresh_index", strict=True))["files"], 1)
+                    self.assertEqual((await call("workspace_status"))["map_format"], 1)
+                    response = await call(
+                        "map_batch",
+                        run="scope",
+                        role="reviewer",
+                        queries=[{"view": "files"}, {"view": "types"}],
+                    )
+                    full = await call(
+                        "map_batch",
+                        run="scope",
+                        role="reviewer",
+                        queries={"ticket": response["results"][0]["ticket"]},
+                    )
+                    self.assertEqual(full["results"][0]["full"]["items"][0]["path"], "Docs/plan.md")
                     self.assertEqual((await call("repo_map"))["items"][0]["module"], "Docs")
                     await call(
                         "plan_update_step",

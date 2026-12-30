@@ -7,12 +7,20 @@ import tempfile
 import time
 from pathlib import PurePosixPath
 
+from . import owners, resources
 from .catalog import ensure
 from .languages import CODE
 from .workspace import MAX_TEXT, digest, normalize, require
 
 ROLES = ("orchestrator", "dev_lead", "engineer", "qa_lead", "qa", "reviewer")
 VIEWS = (
+    "types",
+    "parts",
+    "prefabs",
+    "shared",
+    "boundary",
+    "boundary_links",
+    "neighbors",
     "modules",
     "tests",
     "files",
@@ -45,146 +53,193 @@ def file_info(db, path):
 def project_map(
     ws, view="modules", focus="", path="", role="engineer", offset=0, limit=12, depth=1, version=""
 ):
+    ensure(ws)
+    with ws.connect() as db:
+        return project_page(ws, db, view, focus, path, role, offset, limit, depth, version)
+
+
+def project_page(
+    ws,
+    db,
+    view="modules",
+    focus="",
+    path="",
+    role="engineer",
+    offset=0,
+    limit=12,
+    depth=1,
+    version="",
+):
     require(
         view in VIEWS
         and role in ROLES
-        and 0 <= offset
+        and type(offset) is int
+        and 0 <= offset <= 10000000
+        and type(limit) is int
         and 1 <= limit <= 60
+        and isinstance(focus, str)
         and len(focus) <= 200
+        and type(depth) is int
         and 1 <= depth <= 3,
         "Invalid map request",
     )
-    ensure(ws)
-    with ws.connect() as db:
-        snap = db.execute("SELECT * FROM snapshot").fetchone()
-        require(not version or snap["version"] == version, "Map changed. Restart the query")
-        gaps = json.loads(snap["gaps"])
-        header = dict(
-            project=ws.key[:16],
-            version=snap["version"],
-            role=role,
-            age_s=round(time.time() - snap["checked"], 1),
-            view=view,
-            omitted=len(gaps["issues"]) + gaps["excluded_count"],
-            unresolved=gaps.get("unresolved"),
-            warnings=gaps.get("warnings"),
-        )
-        if path:
-            path = normalize(path)
-            ws.path(path, evidence=True)
-            f = file_info(db, path)
-            header.update(path=path, sha=f["sha"], module=f["module"], warning=f["warning"])
+    snap = db.execute("SELECT * FROM snapshot").fetchone()
+    require(not version or snap["version"] == version, "Map changed. Restart the query")
+    gaps = json.loads(snap["gaps"])
+    header = dict(
+        project=ws.key[:16],
+        version=snap["version"],
+        role=role,
+        age_s=round(time.time() - snap["checked"], 1),
+        view=view,
+        omitted=len(gaps["issues"]) + gaps["excluded_count"],
+        unresolved=gaps.get("unresolved"),
+        warnings=gaps.get("warnings"),
+    )
+    if path:
+        path = normalize(path)
+        ws.path(path, evidence=True)
+        f = file_info(db, path)
+        header.update(path=path, sha=f["sha"], module=f["module"], warning=f["warning"])
 
-        def query(q, *args):
-            return sql_page(db, q, args, offset, limit)
+    def query(q, *args):
+        return sql_page(db, q, args, offset, limit)
 
-        filt = "instr(lower(path||' '||module),lower(?))"
-        if view == "modules":
-            result = query(
-                f"""SELECT module,count(*) files,sum(kind='source') sources,
-                sum(kind NOT IN ('source','document','config','assembly')) assets,
-                sum(lines) lines,sum(warning!='') warnings,
-                min(CASE WHEN kind IN ('assembly','document') THEN path END) guide
-                FROM files WHERE kind!='meta' AND {filt} GROUP BY module
-                ORDER BY files DESC,module""",
-                focus,
-            )
-        elif view == "dependencies":
-            result = query(
-                """SELECT a.module src_module,b.module dst_module,e.kind,
-                  count(DISTINCT e.src) consumers,min(e.src) example
-                  FROM edges e JOIN files a ON e.src=a.path JOIN files b ON e.dst=b.path
-                  WHERE a.module!=b.module AND instr(lower(a.module||' '||b.module),lower(?))
-                  GROUP BY a.module,b.module,e.kind
-                  ORDER BY e.kind LIKE '%hint',consumers DESC,a.module,b.module,e.kind""",
-                focus,
-            )
-        elif view == "tests":
-            result = query(
-                """SELECT path,module,kind,lines FROM files
-                      WHERE kind IN ('source','document','config') AND
-                      (lower('/'||path) GLOB '*/test*' OR lower(path) LIKE '%.spec.%'
-                       OR lower(path) LIKE '%.test.%' OR lower(path) LIKE '%tests.cs'
-                       OR lower(path) LIKE '%_test.py' OR lower('/'||path) LIKE '%/qa/%')
-                      AND instr(lower(path||module),lower(?)) ORDER BY path""",
-                focus,
-            )
-            header["basis"] = "naming hints, verify the runner, inputs and assertions"
-        elif view == "entrypoints":
-            result = query(
-                """SELECT path,owner,name,line,kind FROM symbols WHERE
-                  name IN ('Main','main','Awake','OnEnable','Start','Initialize','Boot','Configure',
-                  'Register','install','setup','run','mount','onload','_ready')
-                  AND instr(lower(path||owner||name),lower(?))
-                  ORDER BY path,line""",
-                focus,
-            )
-            header["basis"] = "naming hints, verify actual registration"
-        elif view in ("files", "assets"):
-            subset = (
-                "kind NOT IN ('meta','source','document','assembly')"
-                if view == "assets"
-                else "kind!='meta'"
-            )
-            result = query(
-                f"""SELECT path,kind,module,lines,warning,json_extract(info,'$.title') title,
-                (SELECT count(*) FROM edges WHERE dst=files.path) inbound,
-                (SELECT count(*) FROM edges WHERE src=files.path AND dst='') unknown
-                FROM files WHERE {subset} AND {filt} ORDER BY lines DESC,path""",
-                focus,
-            )
-        elif view == "symbols":
-            result = query(
-                """SELECT path,owner,name,kind,line,last,start,stop,signature FROM symbols
-                WHERE (?='' OR path=?) AND instr(lower(owner||' '||name||' '||path),lower(?))
-                ORDER BY name=? COLLATE NOCASE DESC,kind='type' DESC,path,line,name""",
-                path,
-                path,
-                focus,
-                focus,
-            )
-        elif view == "gaps":
-            header["issues"] = gaps["issues"][:5]
-            header["excluded"] = gaps["excluded"][:5]
-            result = query(
-                """SELECT path,warning FROM files WHERE warning!=''
-                UNION ALL SELECT src,kind||' '||detail||' @'||min(line) FROM edges WHERE dst=''
-                GROUP BY src,kind,detail
-                UNION ALL SELECT value,'excluded' FROM json_each(?)
-                UNION ALL SELECT '',value FROM json_each(?) ORDER BY 1,2""",
-                json.dumps(gaps["excluded"]),
-                json.dumps(gaps["issues"]),
-            )
+    filt = "instr(lower(path||' '||module),lower(?))"
+    if view in {"types", "parts", "prefabs", "shared", "boundary", "boundary_links"}:
+        if view in {"types", "parts"}:
+            records = owners.collect(db, path, focus, view == "parts")
+            header["basis"] = "Declared owners, verify assembly and generated code"
+        elif view in {"prefabs", "shared"}:
+            records = resources.inventory(db, path, focus, view == "shared")
+            header["basis"] = "Local layout and name candidates only"
         else:
-            require(path, "Pass an indexed project-relative path")
-            if view == "objects":
-                obj = json.loads(f["info"])
-                names = obj.get("objects", {})
-                rows = [
-                    {"id": k, **v}
-                    for k, v in names.items()
-                    if focus in (k, "") or focus.casefold() in v.get("name", "").casefold()
-                ]
-                rows += [
-                    dict(src=a, field=b, dst=c, line=d, known=c in names)
-                    for a, b, c, d in obj.get("local", [])
-                    if not focus or focus in (a, c, b)
-                ]
-                result = page(rows[offset : offset + limit + 1], offset, limit)
-            elif view == "impact":
-                result = impact(db, path, depth, offset, limit)
-            else:
-                first = "dst=?" if role in {"qa", "qa_lead", "reviewer"} else "src=?"
-                result = query(
-                    f"""SELECT src,dst,kind,detail,min(line) line,count(*) sites
-                    FROM edges WHERE (src=? OR dst=?) AND instr(lower(src||dst||kind||detail),lower(?))
-                    GROUP BY src,dst,kind,detail ORDER BY dst='',({first}) DESC,kind,src,dst,detail""",
-                    path,
-                    path,
-                    focus,
-                    path,
-                )
-        return {**header, **result}
+            records = resources.boundary(db, path, focus, view == "boundary_links")
+            header["basis"] = (
+                "Static references only. Verify overrides, loads, visual order and runtime consumers"
+            )
+        result = page(records[offset : offset + limit + 1], offset, limit)
+        result["total"] = len(records)
+    elif view == "neighbors":
+        require(path, "Pass a project-relative path")
+        result = query(
+            """SELECT CASE WHEN src=? THEN dst ELSE src END AS other,
+                     CASE WHEN src=? THEN 'out' ELSE 'in' END AS direction,
+                     kind,count(*) sites,min(line) first
+                     FROM edges WHERE (src=? OR dst=?) AND instr(lower(src||dst||kind),lower(?))
+                     GROUP BY other,direction,kind ORDER BY sites DESC,other,direction,kind""",
+            path,
+            path,
+            path,
+            path,
+            focus,
+        )
+    elif view == "modules":
+        result = query(
+            f"""SELECT module,count(*) files,sum(kind='source') sources,
+            sum(kind NOT IN ('source','document','config','assembly')) assets,
+            sum(lines) lines,sum(warning!='') warnings,
+            min(CASE WHEN kind IN ('assembly','document') THEN path END) guide
+            FROM files WHERE kind!='meta' AND {filt} GROUP BY module
+            ORDER BY files DESC,module""",
+            focus,
+        )
+    elif view == "dependencies":
+        result = query(
+            """SELECT a.module src_module,b.module dst_module,e.kind,
+              count(DISTINCT e.src) consumers,min(e.src) example
+              FROM edges e JOIN files a ON e.src=a.path JOIN files b ON e.dst=b.path
+              WHERE a.module!=b.module AND instr(lower(a.module||' '||b.module),lower(?))
+              GROUP BY a.module,b.module,e.kind
+              ORDER BY e.kind LIKE '%hint',consumers DESC,a.module,b.module,e.kind""",
+            focus,
+        )
+    elif view == "tests":
+        result = query(
+            """SELECT path,module,kind,lines FROM files
+                  WHERE kind IN ('source','document','config') AND
+                  (lower('/'||path) GLOB '*/test*' OR lower(path) LIKE '%.spec.%'
+                   OR lower(path) LIKE '%.test.%' OR lower(path) LIKE '%tests.cs'
+                   OR lower(path) LIKE '%_test.py' OR lower('/'||path) LIKE '%/qa/%')
+                  AND instr(lower(path||module),lower(?)) ORDER BY path""",
+            focus,
+        )
+        header["basis"] = "naming hints, verify the runner, inputs and assertions"
+    elif view == "entrypoints":
+        result = query(
+            """SELECT path,owner,name,line,kind FROM symbols WHERE
+              name IN ('Main','main','Awake','OnEnable','Start','Initialize','Boot','Configure',
+              'Register','install','setup','run','mount','onload','_ready')
+              AND instr(lower(path||owner||name),lower(?))
+              ORDER BY path,line""",
+            focus,
+        )
+        header["basis"] = "naming hints, verify actual registration"
+    elif view in ("files", "assets"):
+        subset = (
+            "kind NOT IN ('meta','source','document','assembly')"
+            if view == "assets"
+            else "kind!='meta'"
+        )
+        result = query(
+            f"""SELECT path,kind,module,lines,warning,json_extract(info,'$.title') title,
+            (SELECT count(*) FROM edges WHERE dst=files.path) inbound,
+            (SELECT count(*) FROM edges WHERE src=files.path AND dst='') unknown
+            FROM files WHERE {subset} AND {filt} ORDER BY lines DESC,path""",
+            focus,
+        )
+    elif view == "symbols":
+        result = query(
+            """SELECT path,owner,name,kind,line,last,start,stop,signature FROM symbols
+            WHERE (?='' OR path=?) AND instr(lower(owner||' '||name||' '||path),lower(?))
+            ORDER BY name=? COLLATE NOCASE DESC,kind='type' DESC,path,line,name""",
+            path,
+            path,
+            focus,
+            focus,
+        )
+    elif view == "gaps":
+        header["issues"] = gaps["issues"][:5]
+        header["excluded"] = gaps["excluded"][:5]
+        result = query(
+            """SELECT path,warning FROM files WHERE warning!=''
+            UNION ALL SELECT src,kind||' '||detail||' @'||min(line) FROM edges WHERE dst=''
+            GROUP BY src,kind,detail
+            UNION ALL SELECT value,'excluded' FROM json_each(?)
+            UNION ALL SELECT '',value FROM json_each(?) ORDER BY 1,2""",
+            json.dumps(gaps["excluded"]),
+            json.dumps(gaps["issues"]),
+        )
+    else:
+        require(path, "Pass an indexed project-relative path")
+        if view == "objects":
+            obj = json.loads(f["info"])
+            names = obj.get("objects", {})
+            rows = [
+                {"id": k, **v}
+                for k, v in names.items()
+                if focus in (k, "") or focus.casefold() in v.get("name", "").casefold()
+            ]
+            rows += [
+                dict(src=a, field=b, dst=c, line=d, known=c in names)
+                for a, b, c, d in obj.get("local", [])
+                if not focus or focus in (a, c, b) or (focus == "[]" and b.endswith("[]"))
+            ]
+            result = page(rows[offset : offset + limit + 1], offset, limit)
+        elif view == "impact":
+            result = impact(db, path, depth, offset, limit)
+        else:
+            first = "dst=?" if role in {"qa", "qa_lead", "reviewer"} else "src=?"
+            result = query(
+                f"""SELECT src,dst,kind,detail,min(line) line,count(*) sites
+                FROM edges WHERE (src=? OR dst=?) AND instr(lower(src||dst||kind||detail),lower(?))
+                GROUP BY src,dst,kind,detail ORDER BY dst='',({first}) DESC,kind,src,dst,detail""",
+                path,
+                path,
+                focus,
+                path,
+            )
+    return {**header, **result}
 
 
 def impact(db, path, depth, offset, limit):

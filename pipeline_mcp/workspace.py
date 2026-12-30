@@ -231,12 +231,14 @@ class Workspace:
         with self.connect(True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             require(version in (0, 1), "Unsupported store schema")
-            if version:
-                return
-            for stmt in SCHEMA.split(";"):
-                if stmt.strip():
-                    db.execute(stmt)
-            db.execute("PRAGMA user_version=1")
+            if not version:
+                for stmt in SCHEMA.split(";"):
+                    if stmt.strip():
+                        db.execute(stmt)
+                db.execute("PRAGMA user_version=1")
+            from .results import initialize
+
+            initialize(db)
 
 
 SCHEMA = """
